@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -73,6 +74,21 @@ static void report(void) {
     say("block_devices=%s", names[0] ? names : "none");
 }
 
+/* Write a milestone to OCRAM_S at physical 0x00901000 through /dev/mem.
+ * The trampoline writes 0xCA2D0001 there; start_kernel writes 0xCA2D0002
+ * (see prepare-headless-source.py); this writes 0xCA2D0003 to prove PID 1
+ * ran. Called early in main(), after devtmpfs is mounted. */
+static void ocram_milestone(unsigned int value) {
+    int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+    volatile unsigned int *p;
+    if (fd < 0) return;
+    p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0x00901000);
+    close(fd);
+    if (p == MAP_FAILED) return;
+    *p = value;
+    munmap((void *)p, 4096);
+}
+
 int main(void) {
     char cmdline[1024];
     unsigned hold, timeout, i;
@@ -81,6 +97,22 @@ int main(void) {
     mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
     mount("sysfs", "/sys", "sysfs", MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_RDONLY, NULL);
     mount("devtmpfs", "/dev", "devtmpfs", MS_NOSUID | MS_NOEXEC, NULL);
+    ocram_milestone(0xCA2D0003);
+    /* Write a flag file to the FAT user partition to prove PID 1 ran.
+     * This survives all resets because it's on eMMC. The stock system
+     * mounts this at /mnt/base-us (writable). mmcblk2p7 is the user
+     * data partition (6.2 GB FAT32). */
+    mkdir("/mnt", 0755);
+    mkdir("/mnt/us", 0755);
+    if (mount("/dev/mmcblk2p7", "/mnt/us", "vfat", MS_NOATIME, NULL) == 0) {
+        int fd = open("/mnt/us/KOA2_SMOKE_REACHED", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            dprintf(fd, "smoke-init reached PID 1\n");
+            close(fd);
+        }
+        sync();
+        umount("/mnt/us");
+    }
     kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
     read_line("/proc/cmdline", cmdline, sizeof(cmdline));
     hold = koa2_smoke_parameter(cmdline, "koa2_smoke_hold=", 20, 1, 50);

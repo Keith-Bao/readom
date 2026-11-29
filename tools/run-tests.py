@@ -109,6 +109,16 @@ TESTS = [
     # its dry-run script against a model Kindle (arms, stops before caches, restores).
     ('koa2-exec-wiring', 'python', ['tools/tests/test_koa2_exec_wiring.py'], False),
     ('koa2-exec-dryrun', 'python', ['tools/tests/test_koa2_exec_dryrun.py'], True),
+    # The live Stage F script against the same model Kindle, and its device
+    # name held to the module's: the first live attempt opened the dry-run
+    # module's node and never reached the jump (2026-11-27).
+    ('koa2-exec-jump', 'python', ['tools/tests/test_koa2_exec_jump.py'], True),
+    # Reading /proc/printkbuf after a live jump: every outcome, and an
+    # unreadable buffer never mistaken for one.
+    ('koa2-jump-check', 'python', ['tools/tests/test_koa2_jump_check.py'], False),
+    # The live jump clears XN on the control page's section before branching
+    # there; the first attempt faulted because it did not.
+    ('koa2-jump-xn', 'python', ['tools/tests/test_koa2_jump_xn.py'], False),
     ('koa2-published-kits', 'python', ['tools/tests/test_koa2_published_kits.py'], False),
     ('koa2-installer', 'python', ['tools/tests/test_koa2_installer.py'], False),
     ('patch-series', 'python', ['tools/tests/test_patch_series.py'], False),

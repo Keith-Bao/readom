@@ -144,6 +144,24 @@ koa2_jump_start:
     str r1, [r12, #KJ_STATUS]
     dsb
     isb
+    /* Diagnostic: write milestones before entering the new kernel. The MMU is
+     * off, so these are direct physical stores with no literal pool.
+     *
+     * 1) OCRAM_S at 0x00901000 (on-chip SRAM, may survive WDOG_B).
+     * 2) SNVS LPGPR at 0x30370068 (Low-Power General Purpose Register,
+     *    designed to survive all resets except full power-off).
+     *
+     * Value 0xCA2D0001 = "copy list done, about to enter new kernel".
+     * r1 and r2 are rewritten immediately below by the kernel entry setup. */
+    movw r1, #0x1000
+    movt r1, #0x0090
+    movw r2, #0x0001
+    movt r2, #0xCA2D
+    str r2, [r1]
+    movw r1, #0x0068
+    movt r1, #0x3037
+    str r2, [r1]
+    dsb
     /* The new kernel's entry contract: r0 zero, r1 the machine number, r2 the
      * FDT. head.S reads nothing else. */
     ldr lr, [r12, #KJ_ENTRY]

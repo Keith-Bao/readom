@@ -4,11 +4,25 @@
 #ifdef KOA2_JUMP_LIVE
 #ifdef __KERNEL__
 #include <linux/io.h>
+#include <asm/tlbflush.h>   /* flush_pmd_entry: CP15 c7,c10,1 + L2, no imported symbol */
 extern unsigned char koa2_jump_params[];
 #endif
 #define K2S_WDOG1_PHYS 0x30280000u
 #define K2S_WDOG1_SIZE 0x10u
 #define K2S_WDOG_WSR   0x02u
+/* The control page is lowmem outside the kernel image, which map_lowmem()
+ * (arch/arm/mm/mmu.c) maps as a 1 MiB MT_MEMORY_RW section with PMD_SECT_XN set
+ * (mmu.c marks non-text lowmem execute-never). The module runs from module
+ * space, so it cannot clear the MMU before branching -- jump.S does that as its
+ * first act -- which means the bx into the page, and jump.S up to the point it
+ * clears the M bit, execute with the MMU on, out of an XN page. The first live
+ * attempt faulted there (worklog 2026-11-28). So just before the jump, clear XN
+ * on that one section in the live first-level table and flush it. CP15 and
+ * phys_to_virt only; no imported symbol, so the stock CRC gate still holds. */
+#define K2S_L1_SECT_MASK   0x3u
+#define K2S_L1_TYPE_SECT   0x2u
+#define K2S_PMD_SECT_XN    (1u << 4)
+#define K2S_SECTION_SHIFT  20
 
 static int exec_jump(struct store *s, void __user *arg)
 {
@@ -17,11 +31,13 @@ static int exec_jump(struct store *s, void __user *arg)
     struct koa2_jump_inputs in;
     struct kj_params params;
     size_t blob, params_off, audited=0;
-    u32 ttbcr=0, control=0;
+    u32 ttbcr=0, ttbr0=0, control=0;
     unsigned int control_index;
     unsigned char *control_va;
 #ifdef __KERNEL__
     void __iomem *wdog;
+    u32 *l1, pmd;
+    unsigned int l1_index;
 #endif
     if(s->state!=K2S_SEALED || !s->plan_valid) return -EPERM;
     if(s->plan.segment_count<2) return -EPERM;
@@ -44,12 +60,17 @@ static int exec_jump(struct store *s, void __user *arg)
     blob=(size_t)(koa2_jump_end-koa2_jump_start);
     params_off=(size_t)(koa2_jump_params-koa2_jump_start);
     __asm__ volatile("mrc p15,0,%0,c2,c0,2":"=r"(ttbcr));
+    /* TTBR0 base. TTBCR==0 means TTBR0 covers the whole address space, so the
+     * control page's descriptor is a short section entry in this one table. */
+    __asm__ volatile("mrc p15,0,%0,c2,c0,0":"=r"(ttbr0));
 #else
     blob=KOA2_EXEC_HOST_BLOB;
     params_off=0;
     ttbcr=kshim_ttbcr;
+    ttbr0=0x4000u;   /* host build never reaches the page-table edit (kernel-only) */
 #endif
     if(!blob || blob>PAGE_SIZE || params_off+sizeof(params)>blob || ttbcr!=0) return -EINVAL;
+    if(!ttbr0) return -EINVAL;
     if(allocate_owned(s)!=0) return -ENOMEM;
     control_index=s->count-1;
     control=owned_phys(s,control_index);
@@ -70,6 +91,32 @@ static int exec_jump(struct store *s, void __user *arg)
     }
     memcpy(control_va+params_off,&params,sizeof(params));
 #ifdef __KERNEL__
+    /* Clear XN on the 1 MiB section the control page sits in, so the bx into it
+     * and jump.S's first instructions can run with the MMU still on. The L1
+     * table has 4096 word-sized section entries indexed by bits [31:20] of the
+     * (identity-mapped) physical address. Bail out rather than guess if the
+     * entry is not a section -- it always is for lowmem on this kernel. */
+    l1=(u32 *)phys_to_virt((phys_addr_t)(ttbr0 & ~0x3fffu));
+    l1_index=control >> K2S_SECTION_SHIFT;
+    pmd=l1[l1_index];
+    if((pmd & K2S_L1_SECT_MASK) != K2S_L1_TYPE_SECT) {
+        free_record(&s->owned[control_index]); s->count--;
+        return -EINVAL;
+    }
+    if(pmd & K2S_PMD_SECT_XN) {
+        l1[l1_index] = pmd & ~K2S_PMD_SECT_XN;
+        /* Push the edited descriptor to RAM the kernel's own way: flush_pmd_entry
+         * emits DCCMVAC (CP15 c7,c10,1), the L2 clean and a barrier inline, so it
+         * imports nothing the stock CRC gate would reject (recovery.md section 4
+         * on why __cpuc_flush_dcache_area/outer_clean_range cannot be used). */
+        flush_pmd_entry(&l1[l1_index]);
+        /* Invalidate the stale TLB entry for the section and sync. */
+        __asm__ volatile(
+            "mcr p15,0,%0,c8,c7,1\n\t"   /* TLBIMVA, control's MVA */
+            "dsb\n\t"
+            "isb\n\t"
+            : : "r"(control & ~0xfffu) : "memory");
+    }
     wdog=ioremap(K2S_WDOG1_PHYS,K2S_WDOG1_SIZE);
     if(!wdog) {
         free_record(&s->owned[control_index]); s->count--;

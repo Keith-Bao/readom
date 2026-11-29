@@ -19,6 +19,8 @@ The original kit and its operating sheet are archived in
 
 On 2026-11-23 the marker survived a normal restart; on 2026-11-24 stock suspend passed (`stock_sleep_touch_observed`) and isolated USB reload recovered mass storage. Host work on 2026-11-24 also completed the recovery/early-logging audit, Lab126 printk D-cache write-back, combined QEMU SELinux `policy30` enforcing + multi-context Binder smoke, unified Android 4.1 kernel build, clean-room v1 EPDC helper ARM compile (`epdc-v1`), and `device/amazon/koa2/` hardware contracts. The 2026-11-24 device kit now covers 5 tests (12 SHA256 entries); see [the 2026-11-24 sheet](materials/2026-11-24/README.en.md).
 
+On 2026-11-28 two STAGE F attempts both failed short of a jump, neither replacing the stock kernel. Attempt 1: `exec-jump.sh` opened the dry-run device `/dev/koa2-handoff-exec` instead of `koa2-handoff-jump`; fixed. Attempt 2 reached the module but the `bx` into the control page faulted, because the module enters the trampoline with the MMU still on and that lowmem section is mapped execute-never (`PMD_SECT_XN`). `jump-live.c` now clears XN on that section (via `flush_pmd_entry`, no uncheckable import) before the jump; host tests `koa2-jump-xn`, `koa2-exec-jump`, `koa2-jump-check` were added. Untested on device and the jump module must be rebuilt in WSL. Next: see [the 2026-11-28 sheet](materials/2026-11-28/README.en.md).
+
 ## Where this sits right now
 
 | Question | Answer |

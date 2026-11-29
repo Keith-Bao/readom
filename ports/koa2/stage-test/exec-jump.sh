@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Exec dry-run: quiesce, arm the trampoline, stop before the caches. NO jump.
+# Stage F LIVE JUMP: quiesce, then jump to the headless-smoke kernel. THIS JUMPS.
 # It chains the reversible steps already proven on this device, each behind the
 # guards of its own script:
 #   1) EPDC: initctl stop x, rmmod mxc_epdc_v2_fb    (epdc-quiesce.sh v4)
@@ -8,13 +8,18 @@
 #   3) Touch: stock sleep, drv_debug=4, supply off    (touch-quiesce.sh)
 #   4) CPU1: offline through sysfs hotplug            (cpu1-quiesce.sh)
 #   5) sync; record whether / is read-only (nothing is remounted)
-#   6) insmod koa2_handoff_exec.ko; koa2-stage-client --exec-jump stages,
-#      seals, and asks the module to quiesce-verify, re-audit the copy list,
-#      arm the trampoline in a page it owns and read SCTLR/TTBCR with IRQ/FIQ
-#      masked. The module stops before disabling the caches and gives the page
-#      back; rmmod.
-# then restores in reverse: CPU1 online, touch wake, EPDC reload with its own
-# waveform, start x, start lab126_gui. The watchdog is not touched.
+#   6) insmod koa2_handoff_jump.ko; koa2-stage-client --exec-jump stages,
+#      seals, writes the printkbuf marker, and asks the module to quiesce-verify,
+#      re-audit the copy list, arm the trampoline, feed wdog1, disable the caches
+#      and jump to the headless-smoke kernel (boot/koa2/jump-live.c).
+# IF THE JUMP HAPPENS this script never gets past "stage=exec_jump": the report
+# ends there with no result= line, and the Kindle comes back by itself when the
+# smoke kernel stops feeding the watchdog (about 50 s), or by a 40 s power-key
+# hold. Then run "Jump check: read previous boot (read-only)" BEFORE anything
+# else and before another restart: /proc/printkbuf is only the previous boot.
+# IF THE MODULE REFUSES it returns, and the script restores in reverse: rmmod,
+# CPU1 online, touch wake, EPDC reload with its own waveform, start x, start
+# lab126_gui.
 # Before every action a stage= line is written and synced: after a freeze the
 # last one names the step that did not return. After such a restart, run
 # "Read previous boot recovery log" before anything else.
@@ -77,12 +82,24 @@ printf 'release=%s\nversion=%s\n' "$release" "$version"
     finish refused_unknown_kernel
 # The whole kit, module and client included: a damaged copy refuses here.
 (cd "$HERE" && sha256sum -c SHA256SUMS >/dev/null 2>&1) || finish refused_kit_unverified
+# A jump that works never comes back to remove its lock, and neither does a run
+# cut short by a restart (the first attempt, 2026-11-27, stopped in restore_x).
+# The lock records the boot it was taken in; one from an earlier boot is stale.
+BOOT=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+if [ -d "$BASE/.running" ] && [ -n "$BOOT" ] &&
+   [ "$(cat "$BASE/.running/boot_id" 2>/dev/null)" != "$BOOT" ]; then
+    rm -f "$BASE/.running/boot_id"
+    rmdir "$BASE/.running" 2>/dev/null && printf 'stale_lock_removed=1\n'
+fi
 mkdir "$BASE/.running" 2>/dev/null || finish refused_test_already_running
-trap 'rmdir "$BASE/.running"' 0
+printf '%s\n' "$BOOT" > "$BASE/.running/boot_id"
+unlock() { rm -f "$BASE/.running/boot_id"; rmdir "$BASE/.running"; }
+trap 'unlock' 0
 
 # Preconditions. Nothing is changed until all of them hold.
 loaded bcmdhd && finish refused_wifi_loaded
 loaded "$EXEC" && finish refused_exec_module_already_loaded
+loaded koa2_handoff_exec && finish refused_exec_module_already_loaded
 loaded koa2_handoff_stage && finish refused_stage_module_loaded
 users_of "$EPDC" >/dev/null || finish refused_epdc_not_loaded
 EPDC_KO=
@@ -178,11 +195,11 @@ restore_all() {
         result=exec_restore_failed_restart_required
     else
         case "$result" in
-            exec_armed_pending_restore) result=exec_jump_refused_restored ;;
-            exec_not_quiesced_pending_restore) result=exec_jump_refused_restored_not_quiesced ;;
+            exec_jump_refused_pending_restore) result=exec_jump_refused_restored ;;
+            exec_jump_returned_unexpectedly_pending_restore) result=exec_jump_returned_restored ;;
         esac
     fi
-    rmdir "$BASE/.running"
+    unlock
     stage done
     finish "$result"
 }
@@ -248,36 +265,34 @@ usb_present=0; loaded g_mass_storage && usb_present=1
 CLAIM="$present $touch_present $touch_present $usb_present $usb_present $rootfs_ro"
 printf 'exec_claim=%s\n' "$CLAIM"
 
-# Step 6: the execute module's dry-run. It arms the trampoline and stops before
-# the caches; closing the device frees everything it staged.
+# Step 6: the live module. It stages, seals, marks, re-verifies and jumps; if it
+# refuses instead, closing the device frees everything it staged.
 stage insmod_exec
 insmod "$HERE/$EXEC.ko" || { result=step_exec_insmod_refused; dmesg | grep -E "$EXEC|disagrees|version magic" | tail -20; exit 0; }
 exec_loaded=1
-DEV=/dev/koa2-handoff-exec
-if [ ! -c "$DEV" ] && [ -r /sys/class/misc/koa2-handoff-exec/dev ]; then
-    MAJMIN=$(cat /sys/class/misc/koa2-handoff-exec/dev)
-    DEV=$DIR/koa2-handoff-exec.node
+# The live module registers koa2-handoff-jump (boot/koa2/stage.c, K2S_DEVICE_NAME
+# under KOA2_JUMP_LIVE). The first live attempt (2026-11-27) still named the
+# dry-run module's koa2-handoff-exec here, so the client's open() failed before
+# anything was staged. tools/tests/test_koa2_exec_jump.py holds the two together.
+DEV=/dev/koa2-handoff-jump
+if [ ! -c "$DEV" ] && [ -r /sys/class/misc/koa2-handoff-jump/dev ]; then
+    MAJMIN=$(cat /sys/class/misc/koa2-handoff-jump/dev)
+    DEV=$DIR/koa2-handoff-jump.node
     mknod "$DEV" c "${MAJMIN%%:*}" "${MAJMIN##*:}" || { result=step_exec_node_failed; exit 0; }
 fi
-stage exec_dryrun
+# The last line written before the point of no return. If the jump happens, the
+# report ends here, with no result= line: the stock kernel no longer exists.
+stage exec_jump
 KOA2_EXEC_CLAIM=$CLAIM "$HERE/koa2-stage-client" --device "$DEV" "$HERE/zImage" /sys/firmware/fdt \
     "$HERE/initramfs.cpio.gz" --exec-jump > "$DIR/client.txt" 2>&1
 client_rc=$?
+# Only reached when the module refused, or returned without jumping.
 cat "$DIR/client.txt"
 printf 'client_exit=%s\n' "$client_rc"
-[ "$DEV" = "$DIR/koa2-handoff-exec.node" ] && rm -f "$DEV"
-field() { tr ' ' '\n' < "$DIR/client.txt" | awk -F= -v k="$1" '$1 == k {print $2; exit}'; }
-if [ "$(field exec_stopped_before_caches)" != 1 ] || [ "$(field exec_execute_available)" != 0 ]; then
-    result=step_exec_report_missing
-elif [ "$(field exec_copylist)" != 0 ] || [ "$(field exec_params)" != 0 ]; then
-    result=step_exec_not_armed
-elif [ "$client_rc" = 0 ] && [ "$(field exec_quiesce)" = 0 ]; then
-    result=exec_armed_pending_restore
-elif [ "$client_rc" = 3 ]; then
-    # Armed and stopped before the caches, but the quiesce verdict refused --
-    # most likely / is not read-only. Reported as its own result.
-    result=exec_not_quiesced_pending_restore
+[ "$DEV" = "$DIR/koa2-handoff-jump.node" ] && rm -f "$DEV"
+if [ "$client_rc" = 0 ]; then
+    result=exec_jump_returned_unexpectedly_pending_restore
 else
-    result=step_exec_client_failed
+    result=exec_jump_refused_pending_restore
 fi
 exit 0
