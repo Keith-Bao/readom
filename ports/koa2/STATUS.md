@@ -30,22 +30,35 @@ English: [STATUS.en.md](STATUS.en.md)。流程见 [device-runbook.md](device-run
 3. **OCRAM 和 SNVS 的 I/O 地址无法通过 `/dev/mem` 读取**（`Bad address`），
    原厂内核限制了非 RAM 地址。用内核模块 `ioremap` 才能读。
 
-综合诊断：跳转本身成功（模块无错误返回、XN 修复有效），蹦床启动了（否则会在更短
-时间内触发不同的失败模式），但新内核在 zImage 解压器或极早期 `start_kernel` 阶段
-死亡。smoke-init 在用户分区写标志文件的测试确认了**新内核未到达 PID 1**。
-FDT 改写、布局、zImage 魔数和内核配置均已验证正确。**根本原因尚未定位，需要串口
-或更底层的 OCRAM 存活性测试来区分"蹦床复制表未走完"和"解压器/内核崩溃"。**
+综合诊断：跳转本身成功（模块无错误返回、XN 修复有效），但蹦床在走多页复制表时
+失败。**根因已定位并修复**：`jump.S` 的 `.Llink` 把页尾哨兵设在 `page_start + 4092`
+（`sub r10, r10, #4`），而 `copylist_build` 把 LINK 恰好写在 word 1023（偏移 4092）。
+蹦床的 `bhs .Lpage_end_bad` 在读 LINK 之前就触发，所以多页复制表永远无法跟随链接。
+修复：去掉 `sub r10, r10, #4`，让 r10 = page_start + 4096，允许读全部 1024 个字。
+QEMU Cortex-A7 裸机测试复现了此 bug 并验证了修复（新增 `multipage` 用例）。
+主机 36 项 KOA2 测试通过、0 失败。**真机跳转尚未验证修复后的版本。**
+
+此前在设备上做的 post-mortem 诊断发现三件事（仍然成立，但与蹦床 bug 无关）：
+1. DRAM 内容在 WDOG_B 硬件复位后不保留（ramoops 和 printk 缓冲区均为 0x55 衰退模式）。
+2. SNVS LPGPR 被原厂内核在启动时清零。
+3. OCRAM 和 SNVS 的 I/O 地址无法通过 `/dev/mem` 读取，需内核模块 `ioremap`。
+
+**更正**：此前提交的 STATUS.md 写了"新内核未到达 PID 1（FAT 标志文件不存在）"，
+这个结论**不成立**。标志文件测试本身有缺陷：`mmcblk2p7` 的 FAT 位于分区内 8 KB
+偏移处（由 `loop0` 大小比分区小 8 KB 可知），直接 `mount mmcblk2p7 vfat` 一定失败，
+所以文件永远写不出来。smoke-init 里加的存储挂载代码也违反了该程序"不碰存储"的设计
+规则，已撤回。实际情况是：所有真机跳转都因蹦床的 `-4` bug 而失败在复制表阶段，
+新内核从未被启动过。
 
 ## 眼下的位置
 
 | 问题 | 答案 |
 |---|---|
-| 下一步是什么 | **定位新内核早期启动失败的根因**。蹦床成功进入（XN 修复有效），但新内核未到达 `imx2_wdt_probe`（~70 秒看门狗超时）也未到达 smoke-init（FAT 标志文件不存在）。需要用 OCRAM 存活性测试区分"蹦床复制表未走完"和"zImage 解压器/head.S 崩溃"，或者接串口获取早期启动日志 |
-| 实机结果 | 暂存 `sealed_plan_valid`；exec-dryrun `exec_dryrun_restored`（1709 表项、596 字节蹦床、全部校验通过）；**三次真机跳转**：#1 设备名错误、#2 XN 故障、#3 成功进入蹦床但新内核未启动 |
-| post-mortem 诊断 | DRAM 在 WDOG_B 后不保留（0x55 衰退模式）；SNVS LPGPR 被原厂清零；OCRAM 和 SNVS 无法通过 `/dev/mem` 读取（需内核模块 `ioremap`）；pstore 为空 |
-| 什么在挡着 Android | 同前，加上新内核启动失败尚未解决 |
-| 有没有不可逆的操作 | 没有。三次跳转均由看门狗复位回原厂，未写分区 |
-| 跳转失败能回来吗 | **已验证**：三次跳转全部由 WDOG_B 复位回原厂，设备正常。但 recovery.md 第二节关于 DRAM 保留的假设不成立——printk 缓冲和 ramoops 在 WDOG_B 后不可读 |
+| 下一步是什么 | **真机验证 `-4` 修复**。用修复后的 `jump.S`（已过 QEMU 裸机测试和 36 项主机测试）重编跳转模块并上机跑 STAGE F LIVE JUMP。预期行为：~50 秒自动重启（smoke-init 释放看门狗） |
+| 实机结果 | 暂存 `sealed_plan_valid`；exec-dryrun `exec_dryrun_restored`；多次真机跳转均因 `-4` bug 在复制表阶段失败（~70 秒看门狗超时）；XN 修复有效 |
+| 什么在挡着 Android | 同前；新内核尚未成功启动，待 `-4` 修复真机验证 |
+| 有没有不可逆的操作 | 没有。所有跳转均由看门狗复位回原厂，未写分区 |
+| 跳转失败能回来吗 | **已验证**：多次跳转全部由 WDOG_B 复位回原厂，设备正常 |
 
 ## 交接各件的状态
 

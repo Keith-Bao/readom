@@ -26,7 +26,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 NEEDS = ['arm-linux-gnueabi-gcc', 'qemu-system-arm', 'make']
 KJ_COPIED, KJ_STATUS = 36, 40
 # Upper bound per case; a healthy run reaches its verdict in about a second.
-WAIT_SECONDS = 20
+# The multipage case copies ~1022 pages, which takes longer on QEMU.
+WAIT_SECONDS = 40
 # case: the status expected, and whether pages may already have been copied
 # when it is reached. Once the MMU is off there is no undo, so a refusal that
 # can only happen part way through a list leaves what it had copied; the
@@ -35,6 +36,7 @@ WAIT_SECONDS = 20
 # list koa2_copylist_audit accepted cannot reach the budget at all.
 CASES = {
     'pass': (0xa3, True),
+    'multipage': (0xa3, True),
     'caches_on': (0xe1, False),
     'bad_link': (0xe5, False),
     'bad_source': (0xe6, False),
@@ -82,7 +84,8 @@ def run_case(case, work):
     sock = str(work / ('mon-' + case))
     log = work / ('out-' + case)
     with open(log, 'wb') as out:
-        qemu = subprocess.Popen(['qemu-system-arm', '-M', 'virt', '-cpu', 'cortex-a7', '-m', '128M',
+        ram = '128M' if case != 'multipage' else '256M'
+        qemu = subprocess.Popen(['qemu-system-arm', '-M', 'virt', '-cpu', 'cortex-a7', '-m', ram,
                                  '-display', 'none', '-nic', 'none', '-no-reboot', '-serial', 'file:' + str(log) + '.serial',
                                  '-monitor', 'unix:' + sock + ',server,nowait',
                                  '-kernel', str(HERE / 'jump-test.elf')], stdout=out, stderr=out)
@@ -122,7 +125,7 @@ def run_case(case, work):
         if len(got) < 2:
             return f'cannot read the parameter block\n{serial[-1500:]}'
         copied, got_status = got[0], got[1]
-        if case == 'pass':
+        if case in ('pass', 'multipage'):
             # The stand-in kernel prints after the trampoline has set the status.
             while 'KO!' not in serial and 'X\n' not in serial and time.monotonic() < deadline:
                 time.sleep(0.1)
@@ -130,7 +133,7 @@ def run_case(case, work):
         untouched = words(monitor(sock, f'xp /1wx {int(dest.group(1), 16):#x}'))
         if got_status != status:
             return f'status {got_status:#x}, expected {status:#x} (copied {copied})\n{serial[-1500:]}'
-        if case == 'pass':
+        if case in ('pass', 'multipage'):
             if 'KO!' not in serial:
                 return f'the stand-in kernel did not confirm its registers\n{serial[-1500:]}'
         else:
