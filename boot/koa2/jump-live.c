@@ -126,6 +126,16 @@ static int exec_jump(struct store *s, void __user *arg)
     local_fiq_disable();
     writew(0x5555u,wdog+K2S_WDOG_WSR);
     writew(0xAAAAu,wdog+K2S_WDOG_WSR);
+    /* Per-page flush by virtual address (DCCMVAC), then set/way sweep.
+     * The staged pages hold the zImage, FDT, initramfs and copy list that the
+     * trampoline will read with caches off.  A single set/way flush_cache_all
+     * is not sufficient on this Cortex-A7: dirty L1 lines may still be
+     * draining into L2 when the L2 set/way pass runs. Per-page DCCMVAC
+     * pushes each line to the Point of Coherency (DDR) reliably. */
+    { unsigned int pi;
+      for(pi=0;pi<s->count;pi++)
+          flush_dcache_page(s->owned[pi].page);
+    }
     flush_cache_all();
     __asm__ volatile(
         "dsb\n\t"

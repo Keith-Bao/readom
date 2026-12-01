@@ -36,7 +36,13 @@ English: [STATUS.en.md](STATUS.en.md)。流程见 [device-runbook.md](device-run
 蹦床的 `bhs .Lpage_end_bad` 在读 LINK 之前就触发，所以多页复制表永远无法跟随链接。
 修复：去掉 `sub r10, r10, #4`，让 r10 = page_start + 4096，允许读全部 1024 个字。
 QEMU Cortex-A7 裸机测试复现了此 bug 并验证了修复（新增 `multipage` 用例）。
-主机 36 项 KOA2 测试通过、0 失败。**真机跳转尚未验证修复后的版本。**
+主机 36 项 KOA2 测试通过、0 失败。
+
+**2026-11-30 真机验证**：`-4` 修复后，`.Ldone` 喂狗循环测试确认蹦床**成功走完复制表**
+（Kindle 卡住不重启）。但恢复正常 `bx lr` 跳到 0x80d00000 后仍是 ~70 秒看门狗超时——
+**新内核在 zImage 解压器或 head.S 极早期死亡**。加上 per-page `flush_dcache_page`
+（DCCMVAC，确保源页数据到 DDR）后结果相同。远程诊断手段已用尽，下一步需要串口
+（UART `ttymxc0`，bootargs 已有 `console=ttymxc0,115200`）来获取早期启动日志。
 
 此前在设备上做的 post-mortem 诊断发现三件事（仍然成立，但与蹦床 bug 无关）：
 1. DRAM 内容在 WDOG_B 硬件复位后不保留（ramoops 和 printk 缓冲区均为 0x55 衰退模式）。
@@ -54,9 +60,9 @@ QEMU Cortex-A7 裸机测试复现了此 bug 并验证了修复（新增 `multipa
 
 | 问题 | 答案 |
 |---|---|
-| 下一步是什么 | **真机验证 `-4` 修复**。用修复后的 `jump.S`（已过 QEMU 裸机测试和 36 项主机测试）重编跳转模块并上机跑 STAGE F LIVE JUMP。预期行为：~50 秒自动重启（smoke-init 释放看门狗） |
-| 实机结果 | 暂存 `sealed_plan_valid`；exec-dryrun `exec_dryrun_restored`；多次真机跳转均因 `-4` bug 在复制表阶段失败（~70 秒看门狗超时）；XN 修复有效 |
-| 什么在挡着 Android | 同前；新内核尚未成功启动，待 `-4` 修复真机验证 |
+| 下一步是什么 | **接串口诊断新内核早期启动失败**。蹦床 `-4` 修复已验证（QEMU + 真机 `.Ldone` 测试通过），复制表成功走完，但 `bx lr` 跳到新内核后 ~70 秒看门狗超时。Per-page flush 已加但无改善。需要 UART `ttymxc0` 串口获取 zImage 解压器/head.S 的早期日志 |
+| 实机结果 | 暂存 `sealed_plan_valid`；exec-dryrun `exec_dryrun_restored`；`-4` 修复后 `.Ldone` 喂狗测试卡住（**复制表走完**）；正常跳转 ~70 秒（**新内核未启动**）；XN 修复有效 |
+| 什么在挡着 Android | 同前；蹦床已修好，新内核在极早期死亡（解压器或 head.S），需串口定位 |
 | 有没有不可逆的操作 | 没有。所有跳转均由看门狗复位回原厂，未写分区 |
 | 跳转失败能回来吗 | **已验证**：多次跳转全部由 WDOG_B 复位回原厂，设备正常 |
 
