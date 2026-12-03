@@ -15,7 +15,9 @@ first time:
   * the stock boot's own log (large timestamps), no marker -> jump_not_seen
   * an unreadable buffer is never reported as any of the above
 
-and only the answering lines leave the device: the raw buffer is deleted.
+The report holds only the answering lines. Since 2026-12-02 the raw buffer is
+kept next to it as previous-boot.bin for offline analysis of bit-flipped logs,
+and KOA2_CP checkpoint lines are reduced to their numbers.
 """
 import os
 import pathlib
@@ -104,7 +106,8 @@ for name, buf, want in cases:
     report, kept = run(buf)
     check(result(report) == want, '%s: want %s, got %s\n%s' % (name, want, result(report), report[-500:]))
     if buf is not None:
-        check(kept == ['report.txt'], '%s: only the report may stay, found %s' % (name, kept))
+        check(kept == ['previous-boot.bin', 'report.txt'],
+              '%s: the report and the raw buffer stay, found %s' % (name, kept))
         check('the kernel said 100 ' not in report, '%s: the device log must not be copied wholesale' % name)
 
 report, _ = run(buffer(fresh + smoke))
@@ -112,10 +115,21 @@ check('KOA2_SMOKE PASS released_watchdog' in report, 'the PASS line belongs in t
 check('release=4.1.15-lab126-koa2-headless-smoke' in report, 'the smoke kernel release belongs in the report')
 report, _ = run(buffer(stock, marker=True))
 check(MARKER in report, 'the marker line belongs in the report')
+check('checkpoints=none' in report, 'a buffer without checkpoints reports checkpoints=none')
+
+# Checkpoint kernel: lines are bit-flipped, the majority number in each line wins.
+cps = ['[    0.183844] LPSR mode enabled, DSM will go into LPSR mode!',
+       '[    0.183900] KOA2_CP 20 20 20 20 20 20 20 20 KOA2_CP',
+       '[    0,18\x19950] KOA2^CP 2! 21 21 2q 21 21 31 21 KOA2_CP',
+       '[    0.184000] KOA@_CP 22 22 22 22 2r 22 2" 22 KOAR_CP',
+       '[    0.184100] noise CP 1 2']
+report, _ = run(buffer(fresh[:5] + cps))
+check('checkpoints=20,21,22' in report, 'checkpoints are read through bit flips, in order\n' + report[:600])
+check('last_checkpoint=22' in report, 'the last checkpoint is reported')
 
 if failures:
     for f in failures:
         print('FAIL', f)
     raise SystemExit(1)
 print('KOA2 jump check: smoke pass, marker-only, fresh-boot panic, fresh boot without user space, '
-      'stock log and unreadable buffers each read correctly; only the report is kept')
+      'stock log, checkpoint and unreadable buffers each read correctly; report and raw buffer kept')

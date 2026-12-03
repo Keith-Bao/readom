@@ -144,6 +144,25 @@ koa2_jump_start:
     str r1, [r12, #KJ_STATUS]
     dsb
     isb
+    /* koa2 diagnostic 2026-12-03: write markers to 0x9bd00000 and feed wdog1.
+     * MMU is off, physical addresses work directly. The stock kernel can read
+     * these via /dev/mem after reboot. */
+    ldr r3, .Lmarker_addr
+    ldr r4, .Lmarker_copy_done
+    str r4, [r3]                        @ 0x9bd00000 = 0xK2COPIED
+    ldr r4, [r12, #KJ_ENTRY]
+    str r4, [r3, #4]                    @ 0x9bd00004 = entry address
+    ldr r4, [r12, #KJ_FDT]
+    str r4, [r3, #8]                    @ 0x9bd00008 = FDT address
+    ldr r4, [r12, #KJ_MACHINE]
+    str r4, [r3, #12]                   @ 0x9bd0000c = machine number
+    /* Feed wdog1 at physical 0x30280000, WSR offset 0x02 */
+    ldr r3, .Lwdog_wsr
+    ldr r4, .Lwdog_seq1
+    strh r4, [r3]
+    ldr r4, .Lwdog_seq2
+    strh r4, [r3]
+    dsb
     /* The new kernel's entry contract: r0 zero, r1 the machine number, r2 the
      * FDT. head.S reads nothing else. */
     ldr lr, [r12, #KJ_ENTRY]
@@ -151,6 +170,17 @@ koa2_jump_start:
     ldr r2, [r12, #KJ_FDT]
     mov r0, #0
     bx lr
+.Lmarker_addr:
+    .word 0x9be3fff0                    @ near end of log_goal_first; stock kernel
+                                        @ memcpys it to 0x9be7fff0 then zeroes this
+.Lmarker_copy_done:
+    .word 0x4b324350                    @ "K2CP" = koa2 copy done
+.Lwdog_wsr:
+    .word 0x30280002
+.Lwdog_seq1:
+    .word 0x5555
+.Lwdog_seq2:
+    .word 0xAAAA
 .Lsctlr_bad:
     mov r1, #KJ_FAIL_SCTLR
     b .Lfail
